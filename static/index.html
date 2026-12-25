@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ops Morning Health Dashboard</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<style>
+ body{font-family:"Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+ .CRITICAL{--c:#b42318} .DEGRADED{--c:#a15c00} .LOW_TRAFFIC{--c:#5d6673} .HEALTHY{--c:#127a48}
+ .badge{background:var(--c);color:#fff}
+ dialog#drawer{
+   margin:auto;
+   width:min(42rem,calc(100vw - 2rem));
+   max-height:90vh;
+   border:1px solid #e2e8f0;
+   border-radius:0.75rem;
+   padding:0;
+   box-shadow:0 25px 50px -12px rgba(15,23,42,0.35);
+   overflow:hidden;
+ }
+ dialog#drawer::backdrop{background:rgba(23,35,58,0.55);backdrop-filter:blur(2px)}
+</style>
+</head>
+<body class="bg-slate-100 text-slate-900">
+<header class="sticky top-0 z-30 bg-slate-900/95 backdrop-blur text-white px-5 py-3 flex flex-wrap gap-3 items-center justify-between border-b border-slate-800 shadow-sm">
+  <div class="flex items-center gap-3">
+    <h1 class="text-lg font-semibold tracking-tight">Ops Morning Health Dashboard</h1>
+    <span id="clock" class="text-xs text-slate-300 bg-slate-800 px-2.5 py-1 rounded-md border border-slate-700"></span>
+  </div>
+  <button id="refresh" class="bg-white text-slate-900 hover:bg-slate-100 font-semibold px-4 py-1.5 rounded-md disabled:opacity-50 transition cursor-pointer">Refresh Data</button>
+</header>
+<main class="max-w-6xl mx-auto p-4 space-y-3">
+  <p id="error" role="alert" class="hidden bg-red-100 text-red-900 border border-red-200 p-3 rounded-lg"></p>
+  <section id="banner" aria-live="polite">Loading health data…</section>
+  <section id="list" class="bg-white rounded-lg border border-slate-200 divide-y overflow-hidden"></section>
+</main>
+<dialog id="drawer" aria-label="Integration details"><div id="detail" class="max-h-[90vh] overflow-y-auto p-6 space-y-5 bg-white"></div></dialog>
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const NAMES = {payroll:"Payroll","e-signature":"E-Signature","directory-sync":"Directory Sync",ats:"ATS",notifications:"Notifications"};
+const LABEL = {CRITICAL:"Critical",DEGRADED:"Degraded",LOW_TRAFFIC:"Low traffic",HEALTHY:"Healthy"};
+const badge = s => `<span class="${s} badge inline-block px-2.5 py-0.5 rounded-full text-xs font-semibold tracking-wide">${LABEL[s]}</span>`;
+const pct = v => v == null ? "No data" : v.toFixed(2) + "%";
+const ms = v => v == null ? "No data" : Math.round(v).toLocaleString() + " ms";
+
+let latestOverview = null;
+
+function formatRelative(iso) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+function when(v) {
+  if (!v) return "Never";
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return esc(v);
+  const formatted = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short"
+  }).format(d);
+  return `<span title="${esc(d.toISOString())}">${esc(formatted)}</span><div class="text-[11px] text-slate-500">${esc(formatRelative(v))}</div>`;
+}
+
+function updateClock() {
+  const now = new Date();
+  $("clock").textContent = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short"
+  }).format(now);
+}
+
+async function api(url, options) {
+  const r = await fetch(url, options);
+  if (!r.ok) throw new Error(`${url} returned ${r.status}`);
+  return r.json();
+}
+function fail(e) {
+  $("error").textContent = `Couldn't load data: ${e.message}. Anything shown may be out of date. Check the server, then select Refresh Data.`;
+  $("error").classList.remove("hidden");
+}
+
+// Bar = 24h failure rate, tick = 7-day baseline. Scale tops out at 10% (or the larger value).
+function meter(now, base) {
+  if (now == null) return "";
+  const max = Math.max(10, now, base || 0);
+  const color = now > 5 ? "#b42318" : now >= 2 ? "#a15c00" : "#127a48";
+  const diff = base == null ? "No baseline" : `${now > base ? "▲" : now < base ? "▼" : "="} ${Math.abs(now-base).toFixed(2)} pts vs 7d (${pct(base)})`;
+  return `<div class="relative h-2 bg-slate-200 rounded my-1"><div class="h-2 rounded" style="width:${100*now/max}%;background:${color}"></div>${base == null ? "" : `<div class="absolute -top-1 h-4 w-0.5 bg-slate-900" style="left:${100*base/max}%"></div>`}</div><div class="text-xs text-slate-600">${diff}</div>`;
+}
+const cell = (label, body) => `<div><div class="text-xs text-slate-500">${label}</div>${body}</div>`;
+
+function render(o) {
+  latestOverview = o;
+  const count = s => o.integrations.filter(i => i.status === s).length;
+  $("banner").className = `${o.overall_status} badge rounded-xl p-4 shadow-sm`;
+  $("banner").innerHTML = `<div class="text-2xl font-bold">Platform: ${LABEL[o.overall_status]}</div>
+    <div class="font-semibold mt-0.5">${Object.keys(LABEL).filter(count).map(s => `${count(s)} ${LABEL[s]}`).join(", ")}</div>
+    <div class="text-sm mt-1 opacity-95">Data as of ${when(o.as_of)} · Status uses the 1h and 24h windows.</div>`;
+  $("list").innerHTML = o.integrations.map(i => {
+    const d = i.w24h, hour = i.w1h;
+    // Explains a red row whose 24h numbers look fine
+    const spike = hour.status === i.status && d.status !== i.status ? `<div class="text-xs mt-1">Last 1h: ${pct(hour.failure_rate_pct)} errors, p95 ${ms(hour.p95_ms)}</div>` : "";
+    return `<button data-id="${esc(i.id)}" class="${i.status} w-full text-left grid grid-cols-2 md:grid-cols-6 gap-4 p-4 hover:bg-slate-50 border-l-8 transition cursor-pointer" style="border-left-color:var(--c)">
+      <div><div class="font-semibold text-slate-900">${esc(NAMES[i.id] || i.id)}</div><span class="text-xs border border-slate-300 text-slate-600 rounded px-1.5 py-0.5 inline-block mt-1">Tier ${i.tier}</span></div>
+      <div>${badge(i.status)}${spike}</div>
+      ${cell("24h error rate (5xx + timeouts)", `<div class="font-semibold">${pct(d.failure_rate_pct)}</div>${meter(d.failure_rate_pct, i.w7d.failure_rate_pct)}`)}
+      ${cell("24h p95 latency", `<div class="font-semibold">${ms(d.p95_ms)}</div><div class="text-xs text-slate-600">7d ${ms(i.w7d.p95_ms)}</div>`)}
+      ${cell("24h 4xx warnings", `<span class="inline-block border border-dashed border-slate-400 bg-slate-50 rounded px-2 py-0.5 font-medium">${d.errors["4xx"]}</span>`)}
+      ${cell("Last seen", `<div class="text-sm font-medium">${when(i.last_seen)}</div>`)}
+    </button>`;
+  }).join("");
+}
+
+async function openDetail(id) {
+  $("detail").innerHTML = `<div class="py-8 text-center text-slate-500">Loading details…</div>`;
+  $("drawer").showModal();
+  try {
+    const d = await api(`/api/integrations/${encodeURIComponent(id)}/details`), w = d.windows;
+    const codes = k => Object.entries(d.error_codes_24h[k] || {}).map(([c,n]) => `<span class="inline-block bg-slate-100 border border-slate-200 rounded px-2 py-0.5 text-xs font-mono mr-1 mb-1">${esc(c)}: <b>${n}</b></span>`).join("") || `<span class="text-xs text-slate-400">None</span>`;
+    const h = t => `<h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">${t}</h3>`;
+    $("detail").innerHTML = `
+      <div class="flex items-start justify-between gap-4 pb-3 border-b border-slate-200">
+        <div>
+          <div class="flex items-center gap-2.5 flex-wrap">
+            <h2 class="text-xl font-bold text-slate-900">${esc(NAMES[id] || id)}</h2>
+            ${badge(d.status)}
+          </div>
+          <p class="text-xs text-slate-500 mt-1">Integration ID: <span class="font-mono">${esc(id)}</span></p>
+        </div>
+        <button onclick="drawer.close()" class="px-3 py-1.5 text-sm font-medium rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer">Close</button>
+      </div>
+
+      <section class="bg-slate-50 border border-slate-200 rounded-lg p-4">
+        ${h("What Needs Attention")}
+        <p class="text-sm leading-relaxed text-slate-800">${esc(d.summary)}</p>
+      </section>
+
+      <section>
+        ${h("Errors in the last 24h")}
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+          <div class="border border-red-200 bg-red-50/60 rounded-lg p-3">
+            <div class="text-xs font-semibold text-red-800 mb-1">5xx Errors</div>
+            <div>${codes("5xx")}</div>
+          </div>
+          <div class="border border-amber-200 bg-amber-50/60 rounded-lg p-3">
+            <div class="text-xs font-semibold text-amber-800 mb-1">Timeouts</div>
+            <div>${codes("timeout")}</div>
+          </div>
+          <div class="border border-slate-200 bg-slate-50 rounded-lg p-3">
+            <div class="text-xs font-semibold text-slate-700 mb-1">429 Rate Limits</div>
+            <div>${codes("rate_limit")}</div>
+          </div>
+        </div>
+        <div class="mt-3 border border-dashed border-slate-300 bg-slate-50/70 rounded-lg p-3 text-sm">
+          <div class="text-xs font-semibold text-slate-600 mb-1">4xx Warnings</div>
+          <div>${codes("4xx")}</div>
+        </div>
+      </section>
+
+      <section>
+        ${h("Top failing endpoints (24h)")}
+        <div class="border border-slate-200 rounded-lg divide-y">
+          ${d.top_failing_endpoints_24h.map(e => `<div class="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm"><span class="font-mono text-xs break-all text-slate-800">${esc(e.endpoint)}</span><span class="shrink-0 px-2 py-0.5 rounded bg-red-100 text-red-800 font-semibold text-xs">${e.failures}</span></div>`).join("") || `<div class="px-3.5 py-3 text-sm text-slate-500">No failures.</div>`}
+        </div>
+      </section>
+
+      <section>
+        ${h("Latency")}
+        <div class="border border-slate-200 rounded-lg overflow-hidden">
+          <table class="w-full text-right text-sm">
+            <thead class="bg-slate-50 text-slate-600 text-xs uppercase">
+              <tr><th class="text-left px-3.5 py-2">Window</th><th class="px-3.5 py-2">p50</th><th class="px-3.5 py-2">p95</th><th class="px-3.5 py-2">p99</th></tr>
+            </thead>
+            <tbody class="divide-y">
+              ${["1h","24h","7d"].map(k => `<tr><th class="text-left font-medium px-3.5 py-2 text-slate-700">${k}</th><td class="px-3.5 py-2">${ms(w[k].p50_ms)}</td><td class="px-3.5 py-2">${ms(w[k].p95_ms)}</td><td class="px-3.5 py-2">${ms(w[k].p99_ms)}</td></tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>`;
+  } catch (e) {
+    $("detail").innerHTML = `<div class="space-y-4"><p class="text-sm text-red-700">Couldn't load details: ${esc(e.message)}</p><button onclick="drawer.close()" class="px-3 py-1.5 text-sm rounded-md border border-slate-300">Close</button></div>`;
+  }
+}
+
+async function refresh(reload) {
+  $("refresh").disabled = true;
+  try {
+    if (reload) await api("/api/refresh", {method:"POST"});
+    render(await api("/api/overview"));
+    $("error").classList.add("hidden");
+  } catch (e) { fail(e); }
+  $("refresh").disabled = false;
+}
+$("list").onclick = e => { const row = e.target.closest("[data-id]"); if (row) openDetail(row.dataset.id); };
+$("refresh").onclick = () => refresh(true);
+$("drawer").addEventListener("click", e => { if (e.target === $("drawer")) $("drawer").close(); });
+
+updateClock();
+setInterval(updateClock, 1000);
+setInterval(() => { if (latestOverview) render(latestOverview); }, 15000);
+refresh(false);
+</script>
+</body>
+</html>
